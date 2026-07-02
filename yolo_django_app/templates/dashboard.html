@@ -1,0 +1,107 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="card shadow p-4">
+    <h3 class="mb-4"><i class="fa-solid fa-chart-bar me-2 text-warning"></i>Detection Dashboard</h3>
+
+    <!-- Stat Cards -->
+    <div class="row g-3 mb-4">
+        <div class="col-6 col-md-3">
+            <div class="card text-center p-3 bg-primary text-white">
+                <h2 class="mb-0">{{ total_detections }}</h2>
+                <small>Total Uploads</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card text-center p-3 bg-success text-white">
+                <h2 class="mb-0">{{ total_objects }}</h2>
+                <small>Total Objects</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card text-center p-3 bg-info text-dark">
+                <h2 class="mb-0">{{ unique_classes }}</h2>
+                <small>Unique Classes</small>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card text-center p-3 bg-warning text-dark">
+                <h2 class="mb-0">{{ avg_conf }}%</h2>
+                <small>Avg Confidence</small>
+            </div>
+        </div>
+    </div>
+
+    {% if chart_labels != "[]" %}
+    <div class="row g-4">
+        <!-- Bar Chart -->
+        <div class="col-md-6">
+            <h5><i class="fa-solid fa-ranking-star me-1"></i>Top 10 Detected Classes</h5>
+            <canvas id="barChart" height="200"></canvas>
+        </div>
+
+        <!-- Pie Chart -->
+        <div class="col-md-6">
+            <h5><i class="fa-solid fa-chart-pie me-1"></i>Class Distribution</h5>
+            <canvas id="pieChart" height="200"></canvas>
+        </div>
+
+        <!-- Time Series -->
+        <div class="col-12">
+            <h5><i class="fa-solid fa-chart-line me-1"></i>Uploads Over Time (last 14 days)</h5>
+            <canvas id="timeChart" height="80"></canvas>
+        </div>
+    </div>
+    {% else %}
+    <div class="text-center py-5 text-muted">
+        <i class="fa-solid fa-inbox fa-3x mb-3"></i>
+        <p>No detection data yet. Upload some images first!</p>
+        <a href="{% url 'upload' %}" class="btn btn-primary">Upload Now</a>
+    </div>
+    {% endif %}
+
+    <div class="mt-4 d-flex gap-2">
+        <a href="{% url 'export_csv' %}" class="btn btn-outline-success btn-sm">
+            <i class="fa-solid fa-file-csv me-1"></i>Export CSV
+        </a>
+    </div>
+</div>
+
+{% if chart_labels != "[]" %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+const COLORS = ['#0d6efd','#198754','#0dcaf0','#ffc107','#dc3545','#6f42c1','#fd7e14','#20c997'];
+
+new Chart(document.getElementById('barChart'), {
+    type: 'bar',
+    data: {
+        labels: {{ chart_labels|safe }},
+        datasets: [{ label: 'Count', data: {{ chart_data|safe }},
+            backgroundColor: 'rgba(13,110,253,0.7)', borderRadius: 6 }]
+    },
+    options: { responsive: true, plugins: { legend: { display: false } },
+               scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+});
+
+new Chart(document.getElementById('pieChart'), {
+    type: 'doughnut',
+    data: {
+        labels: {{ pie_labels|safe }},
+        datasets: [{ data: {{ pie_data|safe }}, backgroundColor: COLORS }]
+    },
+    options: { responsive: true, plugins: { legend: { position: 'right' } } }
+});
+
+new Chart(document.getElementById('timeChart'), {
+    type: 'line',
+    data: {
+        labels: {{ time_labels|safe }},
+        datasets: [{ label: 'Uploads', data: {{ time_data|safe }},
+            borderColor: '#198754', backgroundColor: 'rgba(25,135,84,0.1)',
+            fill: true, tension: 0.3, pointRadius: 4 }]
+    },
+    options: { responsive: true, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+});
+</script>
+{% endif %}
+{% endblock %}

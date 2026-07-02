@@ -1,0 +1,5 @@
+django==4.2
+ultralytics
+opencv-python
+pillow
+imageio-ffmpeg

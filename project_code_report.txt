@@ -1,0 +1,624 @@
+================================================================
+YOLO OBJECT DETECTION SYSTEM - PROJECT REPORT CODE
+================================================================
+
+
+----------------------------------------------------------------
+1. models.py  (Database Models)
+----------------------------------------------------------------
+
+from django.db import models
+from django.contrib.auth.models import User
+
+
+class Detection(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    file = models.FileField(upload_to='uploads/')
+    result_file = models.FileField(upload_to='results/', null=True, blank=True)
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+    labels = models.TextField(blank=True, default='')
+    model_used = models.CharField(max_length=50, default='yolov8m')
+    conf_threshold = models.FloatField(default=0.4)
+    source_type = models.CharField(max_length=20, default='upload')
+
+    def get_labels_list(self):
+        return [l.strip() for l in self.labels.split(',') if l.strip()]
+
+
+class DetectionEvent(models.Model):
+    detection = models.ForeignKey(Detection, on_delete=models.CASCADE, related_name='events')
+    class_name = models.CharField(max_length=100)
+    confidence = models.FloatField()
+    x1 = models.FloatField()
+    y1 = models.FloatField()
+    x2 = models.FloatField()
+    y2 = models.FloatField()
+    frame_number = models.IntegerField(default=0)
+
+
+----------------------------------------------------------------
+2. yolo_utils.py  (Core YOLO Detection Engine)
+----------------------------------------------------------------
+
+from ultralytics import YOLO
+import cv2
+import os
+import subprocess
+import imageio_ffmpeg
+import time
+
+AVAILABLE_MODELS = {
+    'yolov8n': 'yolov8n.pt',
+    'yolov8m': 'yolov8m.pt',
+}
+
+_model_cache = {}
+
+
+def get_model(model_name='yolov8m'):
+    if model_name not in _model_cache:
+        pt_file = AVAILABLE_MODELS.get(model_name, 'yolov8m.pt')
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        model_path = os.path.join(base_dir, pt_file)
+        _model_cache[model_name] = YOLO(model_path)
+    return _model_cache[model_name]
+
+
+def detect_image(input_path, output_path, model_name='yolov8m', conf=0.4, class_filter=None):
+    model = get_model(model_name)
+    results = model(input_path, conf=conf)
+    labels, counts, events = [], {}, []
+
+    for r in results:
+        for box in r.boxes:
+            cls = int(box.cls[0])
+            confidence = float(box.conf[0])
+            name = model.names[cls]
+            if class_filter and name not in class_filter:
+                continue
+            labels.append(f"{name} ({confidence:.2f})")
+            counts[name] = counts.get(name, 0) + 1
+            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
+            events.append({'class_name': name, 'confidence': confidence,
+                           'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'frame_number': 0})
+        r.save(filename=output_path)
+
+    return labels, counts, events
+
+
+def detect_video(input_path, output_path, model_name='yolov8m', conf=0.4, class_filter=None):
+    model = get_model(model_name)
+    cap = cv2.VideoCapture(input_path)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25
+
+    tmp_path = output_path + '_tmp.mp4'
+    out = cv2.VideoWriter(tmp_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
+
+    counts, seen_labels, events, frame_num = {}, set(), [], 0
+
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+        result = model(frame, conf=conf, verbose=False)[0]
+        for box in result.boxes:
+            cls = int(box.cls[0])
+            name = model.names[cls]
+            if class_filter and name not in class_filter:
+                continue
+            confidence = float(box.conf[0])
+            seen_labels.add(name)
+            counts[name] = counts.get(name, 0) + 1
+            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
+            events.append({'class_name': name, 'confidence': confidence,
+                           'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'frame_number': frame_num})
+        out.write(result.plot())
+        frame_num += 1
+
+    cap.release()
+    out.release()
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run(
+        [ffmpeg_exe, '-y', '-i', tmp_path, '-vcodec', 'libx264', '-crf', '23',
+         '-preset', 'fast', output_path],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    os.remove(tmp_path)
+
+    labels = [f"{name} (seen in video)" for name in seen_labels]
+    return labels, {name: 1 for name in seen_labels}, events
+
+
+def live_feed_frames(model_name='yolov8m', conf=0.4, source=0):
+    try:
+        src = int(source)
+    except (ValueError, TypeError):
+        src = str(source).strip()
+
+    cap = cv2.VideoCapture(src)
+    if isinstance(src, str) and src.startswith('http'):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    else:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    model = get_model(model_name)
+    last_annotated = None
+    frame_count = 0
+    SKIP_FRAMES = 2
+    fps_start = time.time()
+    fps_display = 0.0
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_count % (SKIP_FRAMES + 1) == 0:
+                elapsed = time.time() - fps_start
+                fps_display = round((SKIP_FRAMES + 1) / elapsed, 1) if elapsed > 0 else 0
+                fps_start = time.time()
+
+                small = cv2.resize(frame, (320, 240))
+                result = model(small, conf=conf, verbose=False)[0]
+                annotated = result.plot(img=cv2.resize(small, (frame.shape[1], frame.shape[0])))
+
+                cv2.putText(annotated, f"FPS: {fps_display}", (10, 25),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                cv2.putText(annotated, f"Objects: {len(result.boxes)}", (10, 55),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
+                cv2.putText(annotated, f"Model: {model_name}", (10, 85),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+                last_annotated = annotated
+
+            frame_count += 1
+            output = last_annotated if last_annotated is not None else frame
+            _, jpeg = cv2.imencode('.jpg', output, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
+    finally:
+        cap.release()
+
+
+----------------------------------------------------------------
+3. views.py  (Django Views)
+----------------------------------------------------------------
+
+import os, json, csv
+from django.shortcuts import render, get_object_or_404, redirect
+from django.contrib.auth.decorators import login_required
+from django.http import StreamingHttpResponse, HttpResponse, FileResponse, JsonResponse
+from django.conf import settings
+from django.views.decorators.csrf import csrf_exempt
+from collections import Counter
+from .models import Detection, DetectionEvent
+from .yolo_utils import detect_image, detect_video, live_feed_frames, AVAILABLE_MODELS
+
+
+@login_required
+def upload_file(request):
+    if request.method == 'POST' and request.FILES.get('file'):
+        uploaded_file = request.FILES['file']
+        model_name = request.POST.get('model', 'yolov8m')
+        conf = float(request.POST.get('conf', 0.4))
+        selected_classes = request.POST.getlist('classes')
+        class_filter = selected_classes if selected_classes else None
+
+        detection = Detection.objects.create(
+            user=request.user, file=uploaded_file,
+            model_used=model_name, conf_threshold=conf, source_type='upload'
+        )
+
+        input_path = detection.file.path
+        results_dir = os.path.join(settings.MEDIA_ROOT, 'results')
+        os.makedirs(results_dir, exist_ok=True)
+
+        import uuid
+        ext = os.path.splitext(uploaded_file.name)[1]
+        output_path = os.path.join(results_dir, f"{uuid.uuid4().hex}{ext}")
+
+        file_name = uploaded_file.name.lower()
+        is_video = file_name.endswith(('.mp4', '.avi', '.mov', '.mkv'))
+        is_image = file_name.endswith(('.jpg', '.jpeg', '.png'))
+
+        if is_image:
+            labels, counts, events = detect_image(input_path, output_path, model_name, conf, class_filter)
+        elif is_video:
+            labels, counts, events = detect_video(input_path, output_path, model_name, conf, class_filter)
+
+        detection.result_file = 'results/' + os.path.basename(output_path)
+        detection.labels = ','.join(labels)
+        detection.save()
+
+        DetectionEvent.objects.bulk_create([
+            DetectionEvent(detection=detection, **ev) for ev in events
+        ])
+
+        return render(request, 'result.html', {
+            'file': detection, 'is_video': is_video,
+            'labels': labels, 'counts': counts, 'events': events,
+        })
+
+    return render(request, 'upload.html', {'models': AVAILABLE_MODELS})
+
+
+@login_required
+def live_feed(request):
+    model_name = request.GET.get('model', 'yolov8m')
+    conf = float(request.GET.get('conf', 0.4))
+    source = request.GET.get('source', '0')
+    return StreamingHttpResponse(
+        live_feed_frames(model_name=model_name, conf=conf, source=source),
+        content_type='multipart/x-mixed-replace; boundary=frame'
+    )
+
+
+@login_required
+def dashboard(request):
+    detections = Detection.objects.filter(user=request.user)
+    all_labels, confidences, daily_counts = [], [], {}
+
+    for d in detections:
+        date_str = d.uploaded_at.strftime('%Y-%m-%d')
+        daily_counts[date_str] = daily_counts.get(date_str, 0) + 1
+        for ev in d.events.all():
+            all_labels.append(ev.class_name)
+            confidences.append(ev.confidence)
+
+    counts = Counter(all_labels).most_common(10)
+    avg_conf = round(sum(confidences) / len(confidences) * 100, 1) if confidences else 0
+    sorted_days = sorted(daily_counts.items())[-14:]
+
+    return render(request, 'dashboard.html', {
+        'chart_labels': json.dumps([c[0] for c in counts]),
+        'chart_data': json.dumps([c[1] for c in counts]),
+        'pie_labels': json.dumps([c[0] for c in Counter(all_labels).most_common(8)]),
+        'pie_data': json.dumps([c[1] for c in Counter(all_labels).most_common(8)]),
+        'time_labels': json.dumps([d[0] for d in sorted_days]),
+        'time_data': json.dumps([d[1] for d in sorted_days]),
+        'total_detections': detections.count(),
+        'total_objects': len(all_labels),
+        'unique_classes': len(set(all_labels)),
+        'avg_conf': avg_conf,
+    })
+
+
+@login_required
+def download_json(request, pk):
+    detection = get_object_or_404(Detection, pk=pk, user=request.user)
+    events = list(detection.events.values(
+        'class_name', 'confidence', 'x1', 'y1', 'x2', 'y2', 'frame_number'))
+    data = {
+        'detection_id': detection.pk,
+        'uploaded_at': detection.uploaded_at.isoformat(),
+        'model_used': detection.model_used,
+        'conf_threshold': detection.conf_threshold,
+        'labels': detection.get_labels_list(),
+        'events': events,
+    }
+    response = HttpResponse(json.dumps(data, indent=2), content_type='application/json')
+    response['Content-Disposition'] = f'attachment; filename="detection_{pk}.json"'
+    return response
+
+
+@csrf_exempt
+def api_detect(request):
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=401)
+
+    file = request.FILES.get('file')
+    model_name = request.POST.get('model', 'yolov8m')
+    conf = float(request.POST.get('conf', 0.4))
+
+    import uuid, tempfile
+    ext = os.path.splitext(file.name)[1]
+    tmp_in = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4().hex}{ext}")
+    tmp_out = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4().hex}{ext}")
+
+    with open(tmp_in, 'wb') as f:
+        for chunk in file.chunks():
+            f.write(chunk)
+
+    labels, counts, events = detect_image(tmp_in, tmp_out, model_name, conf)
+
+    for p in [tmp_in, tmp_out]:
+        if os.path.exists(p):
+            os.remove(p)
+
+    return JsonResponse({'labels': labels, 'counts': counts, 'detections': events})
+
+
+----------------------------------------------------------------
+4. urls.py  (URL Routes)
+----------------------------------------------------------------
+
+from django.urls import path
+from .views import (
+    upload_file, history, live_page, live_feed,
+    delete_detection, download_result, download_json,
+    dashboard, export_csv, api_detect, api_models, api_health,
+)
+
+urlpatterns = [
+    path('',                    upload_file,       name='upload'),
+    path('history/',            history,           name='history'),
+    path('live/',               live_page,         name='live_feed'),
+    path('live/stream/',        live_feed,         name='live_stream'),
+    path('delete/<int:pk>/',    delete_detection,  name='delete_detection'),
+    path('download/<int:pk>/',  download_result,   name='download_result'),
+    path('download/json/<int:pk>/', download_json, name='download_json'),
+    path('dashboard/',          dashboard,         name='dashboard'),
+    path('export/csv/',         export_csv,        name='export_csv'),
+    path('api/detect/',         api_detect,        name='api_detect'),
+    path('api/models/',         api_models,        name='api_models'),
+    path('api/health/',         api_health,        name='api_health'),
+]
+
+
+----------------------------------------------------------------
+5. settings.py  (Key Settings)
+----------------------------------------------------------------
+
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'detector',
+    'users',
+]
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+}
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+
+LOGIN_REDIRECT_URL = 'upload'
+LOGOUT_REDIRECT_URL = 'login'
+LOGIN_URL = 'login'
+
+
+----------------------------------------------------------------
+6. users/views.py  (Authentication)
+----------------------------------------------------------------
+
+from django.shortcuts import render, redirect
+from django.contrib.auth import login, logout
+from .forms import RegisterForm
+from django.contrib.auth.forms import AuthenticationForm
+
+
+def register_view(request):
+    form = RegisterForm(request.POST or None)
+    if request.method == 'POST' and form.is_valid():
+        user = form.save()
+        login(request, user)
+        return redirect('upload')
+    return render(request, 'register.html', {'form': form})
+
+
+def login_view(request):
+    form = AuthenticationForm(data=request.POST or None)
+    if request.method == 'POST' and form.is_valid():
+        login(request, form.get_user())
+        return redirect('upload')
+    return render(request, 'login.html', {'form': form})
+
+
+def logout_view(request):
+    logout(request)
+    return redirect('login')
+
+
+----------------------------------------------------------------
+7. admin.py  (Django Admin Configuration)
+----------------------------------------------------------------
+
+from django.contrib import admin
+from .models import Detection, DetectionEvent
+
+
+class DetectionEventInline(admin.TabularInline):
+    model = DetectionEvent
+    extra = 0
+    readonly_fields = ('class_name', 'confidence', 'x1', 'y1', 'x2', 'y2', 'frame_number')
+
+
+@admin.register(Detection)
+class DetectionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'model_used', 'conf_threshold', 'source_type', 'uploaded_at')
+    list_filter = ('model_used', 'source_type', 'user')
+    search_fields = ('labels', 'user__username')
+    inlines = [DetectionEventInline]
+
+
+@admin.register(DetectionEvent)
+class DetectionEventAdmin(admin.ModelAdmin):
+    list_display = ('id', 'detection', 'class_name', 'confidence', 'frame_number')
+    list_filter = ('class_name',)
+    search_fields = ('class_name',)
+
+
+----------------------------------------------------------------
+8. requirements.txt  (Dependencies)
+----------------------------------------------------------------
+
+django==4.2
+ultralytics
+opencv-python
+pillow
+imageio-ffmpeg
+
+
+----------------------------------------------------------------
+9. Migration  (0003_detection_event.py)
+----------------------------------------------------------------
+
+from django.db import migrations, models
+import django.db.models.deletion
+
+
+class Migration(migrations.Migration):
+
+    dependencies = [
+        ('detector', '0002_detection_labels'),
+    ]
+
+    operations = [
+        migrations.AddField(
+            model_name='detection',
+            name='model_used',
+            field=models.CharField(default='yolov8m', max_length=50),
+        ),
+        migrations.AddField(
+            model_name='detection',
+            name='conf_threshold',
+            field=models.FloatField(default=0.4),
+        ),
+        migrations.AddField(
+            model_name='detection',
+            name='source_type',
+            field=models.CharField(default='upload', max_length=20),
+        ),
+        migrations.CreateModel(
+            name='DetectionEvent',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True,
+                                           serialize=False, verbose_name='ID')),
+                ('class_name', models.CharField(max_length=100)),
+                ('confidence', models.FloatField()),
+                ('x1', models.FloatField()),
+                ('y1', models.FloatField()),
+                ('x2', models.FloatField()),
+                ('y2', models.FloatField()),
+                ('frame_number', models.IntegerField(default=0)),
+                ('detection', models.ForeignKey(
+                    on_delete=django.db.models.deletion.CASCADE,
+                    related_name='events',
+                    to='detector.detection'
+                )),
+            ],
+        ),
+    ]
+
+
+----------------------------------------------------------------
+10. PROJECT STRUCTURE
+----------------------------------------------------------------
+
+yolo_django_app/
+|-- detector/
+|   |-- migrations/
+|   |   |-- 0001_initial.py
+|   |   |-- 0002_detection_labels.py
+|   |   |-- 0003_detection_event.py
+|   |-- admin.py
+|   |-- models.py
+|   |-- urls.py
+|   |-- views.py
+|   |-- yolo_utils.py
+|-- templates/
+|   |-- base.html
+|   |-- dashboard.html
+|   |-- history.html
+|   |-- live.html
+|   |-- login.html
+|   |-- register.html
+|   |-- result.html
+|   |-- upload.html
+|-- users/
+|   |-- forms.py
+|   |-- models.py
+|   |-- urls.py
+|   |-- views.py
+|-- yolo_django_app/
+|   |-- settings.py
+|   |-- urls.py
+|   |-- wsgi.py
+|-- media/
+|   |-- uploads/
+|   |-- results/
+|-- manage.py
+|-- requirements.txt
+|-- yolov8n.pt
+|-- yolov8m.pt
+
+
+----------------------------------------------------------------
+11. KEY FEATURES SUMMARY
+----------------------------------------------------------------
+
+CORE DETECTION
+- Image detection (JPG, PNG)
+- Video detection (MP4, AVI, MOV, MKV)
+- Real-time webcam detection (30+ FPS)
+- IP Camera / RTSP stream detection
+- Multi-class detection (80 COCO classes)
+- Bounding box with coordinates
+- Confidence score per detection
+- Non-Maximum Suppression (NMS) via YOLO
+
+MODEL SUPPORT
+- YOLOv8 Nano  (yolov8n.pt) - fast
+- YOLOv8 Medium (yolov8m.pt) - accurate
+- Model caching (loaded once, reused)
+- Model switching on-the-fly
+
+PERFORMANCE
+- Frame skipping (every 3rd frame for live)
+- Resize to 320x240 for inference, scale back
+- JPEG quality 70 for streaming
+- Async MJPEG streaming
+
+DATA & EXPORT
+- CSV export of all detections
+- JSON export per detection with bbox data
+- Detection history with search & date filter
+- Pagination (10 per page)
+
+ANALYTICS DASHBOARD
+- Total uploads count
+- Total objects detected
+- Unique classes count
+- Average confidence percentage
+- Bar chart - top 10 classes
+- Doughnut pie chart - class distribution
+- Line chart - uploads over time (14 days)
+
+REST API
+- POST /detect/api/detect/   - detect objects in uploaded image
+- GET  /detect/api/models/   - list available models
+- GET  /detect/api/health/   - health check
+
+USER SYSTEM
+- Register / Login / Logout
+- Per-user detection history
+- Role-based data isolation
+
+UI FEATURES
+- Dark / Light mode toggle
+- File preview before upload
+- Confidence threshold slider
+- Class filter (select specific COCO classes)
+- Live stream Start/Stop controls
+- Snapshot capture from live feed
+- Font Awesome icons throughout
+
+================================================================
+END OF REPORT CODE
+================================================================

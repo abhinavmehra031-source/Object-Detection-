@@ -1,0 +1,149 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="card shadow p-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2><i class="fa-solid fa-check-circle text-success me-2"></i>Detection Result</h2>
+        <div class="d-flex gap-2 align-items-center">
+            <span class="badge bg-secondary">{{ file.model_used }}</span>
+            <span class="badge bg-info text-dark">conf ≥ {{ file.conf_threshold }}</span>
+        </div>
+    </div>
+
+    <div class="row justify-content-center">
+        {% if is_video %}
+        <div class="col-md-8 text-center">
+            <video class="w-100 rounded shadow" controls>
+                <source src="{{ file.result_file.url }}" type="video/mp4">
+            </video>
+        </div>
+        <div class="col-12 mt-4">
+            <h5>Objects Found in Video</h5>
+            {% if counts %}
+            <table class="table table-bordered table-sm">
+                <thead class="table-dark"><tr><th>Object</th><th>Status</th></tr></thead>
+                <tbody>
+                {% for name, count in counts.items %}
+                    <tr><td>{{ name }}</td><td><span class="badge bg-success">Detected</span></td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <p class="text-muted">No objects detected</p>
+            {% endif %}
+        </div>
+        {% else %}
+        <div class="col-md-6 text-center">
+            <p class="text-muted">Original</p>
+            <img src="{{ file.file.url }}" class="img-fluid rounded shadow">
+        </div>
+        <div class="col-md-6 text-center">
+            <p class="text-muted">Detected</p>
+            <img src="{{ file.result_file.url }}" class="img-fluid rounded shadow">
+        </div>
+        {% endif %}
+    </div>
+
+    {% if not is_video %}
+    <div class="row mt-4">
+        <!-- Object Counts -->
+        <div class="col-md-4">
+            <h5><i class="fa-solid fa-list-ol me-1"></i>Object Counts</h5>
+            {% if counts %}
+            <table class="table table-bordered table-sm">
+                <thead class="table-dark"><tr><th>Object</th><th>Count</th></tr></thead>
+                <tbody>
+                {% for name, count in counts.items %}
+                    <tr><td>{{ name }}</td><td><span class="badge bg-primary">{{ count }}</span></td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <p class="text-muted">No objects detected</p>
+            {% endif %}
+        </div>
+
+        <!-- Confidence Chart -->
+        <div class="col-md-8">
+            <h5><i class="fa-solid fa-chart-bar me-1"></i>Confidence Scores</h5>
+            {% if events %}
+            <canvas id="confChart" height="120"></canvas>
+            {% else %}
+            <p class="text-muted">No detections to chart</p>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- BBox Details Table -->
+    {% if events %}
+    <div class="mt-3">
+        <h5><i class="fa-solid fa-table me-1"></i>Detection Details</h5>
+        <div style="max-height:220px; overflow-y:auto;">
+        <table class="table table-sm table-striped table-bordered">
+            <thead class="table-dark sticky-top">
+                <tr><th>#</th><th>Class</th><th>Confidence</th><th>x1</th><th>y1</th><th>x2</th><th>y2</th></tr>
+            </thead>
+            <tbody>
+            {% for ev in events %}
+            <tr>
+                <td>{{ forloop.counter }}</td>
+                <td><span class="badge bg-secondary">{{ ev.class_name }}</span></td>
+                <td>
+                    <div class="progress" style="height:16px; min-width:80px;">
+                        <div class="progress-bar bg-success" style="width:{{ ev.confidence|floatformat:0 }}0%">
+                            {{ ev.confidence|floatformat:2 }}
+                        </div>
+                    </div>
+                </td>
+                <td>{{ ev.x1|floatformat:0 }}</td>
+                <td>{{ ev.y1|floatformat:0 }}</td>
+                <td>{{ ev.x2|floatformat:0 }}</td>
+                <td>{{ ev.y2|floatformat:0 }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+    {% endif %}
+    {% endif %}
+
+    <div class="mt-4 d-flex gap-2 flex-wrap">
+        <a href="{% url 'download_result' file.pk %}" class="btn btn-success">
+            <i class="fa-solid fa-download me-1"></i>Download Result
+        </a>
+        <a href="{% url 'download_json' file.pk %}" class="btn btn-outline-info">
+            <i class="fa-solid fa-file-code me-1"></i>Export JSON
+        </a>
+        <a href="{% url 'upload' %}" class="btn btn-secondary">
+            <i class="fa-solid fa-arrow-left me-1"></i>Try Another
+        </a>
+    </div>
+</div>
+
+{% if events and not is_video %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+const evData = {{ events|safe }};
+const labels = evData.map((e, i) => `${e.class_name} #${i+1}`);
+const confs = evData.map(e => (e.confidence * 100).toFixed(1));
+new Chart(document.getElementById('confChart'), {
+    type: 'bar',
+    data: {
+        labels: labels,
+        datasets: [{
+            label: 'Confidence %',
+            data: confs,
+            backgroundColor: confs.map(c => c >= 70 ? 'rgba(25,135,84,0.7)' : c >= 50 ? 'rgba(255,193,7,0.7)' : 'rgba(220,53,69,0.7)'),
+            borderRadius: 4,
+        }]
+    },
+    options: {
+        responsive: true,
+        plugins: { legend: { display: false } },
+        scales: { y: { beginAtZero: true, max: 100, ticks: { callback: v => v + '%' } } }
+    }
+});
+</script>
+{% endif %}
+{% endblock %}
