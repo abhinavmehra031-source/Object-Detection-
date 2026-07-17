@@ -15,8 +15,8 @@ services:
     runtime: python
     plan: free
     rootDir: yolo_django_app
-    buildCommand: cd yolo_django_app && pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate
-    startCommand: gunicorn yolo_django_app.wsgi --bind 0.0.0.0:$PORT
+    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
+    startCommand: python manage.py migrate && gunicorn yolo_django_app.wsgi --bind 0.0.0.0:$PORT
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
