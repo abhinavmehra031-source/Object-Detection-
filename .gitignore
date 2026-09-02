@@ -8,6 +8,11 @@ __pycache__/
 venv/
 env/
 
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
 # Django
 *.sqlite3
 media/
@@ -15,6 +20,7 @@ staticfiles/
 
 # YOLO model weights
 *.pt
+*.onnx
 
 # IDE
 .idea/
@@ -23,3 +29,7 @@ staticfiles/
 # OS
 .DS_Store
 Thumbs.db
+
+# Caches / logs
+.cache/
+*.log
