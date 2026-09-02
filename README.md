@@ -2,6 +2,10 @@
 
 A full-stack computer-vision web application for real-time and file-based object detection using YOLOv8 and Django.
 
+## 🌐 Live Demo
+
+**[View Live Project](https://object-detection-using-yolo-9xhw.onrender.com)**
+
 ## ✨ Features
 
 - 🖼️ Upload images for object detection
